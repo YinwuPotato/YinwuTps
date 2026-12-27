@@ -1,0 +1,9 @@
+﻿name: YinwuTps
+version: 1.0.0
+main: io.yinwu.tps.YinwuTps
+api-version: '26.3'
+folia-supported: true
+load: POSTWORLD
+authors: [Yinwu]
+description: 把 Folia/Canvas 内置 /tps 接管为中文服务器健康报告（按 tick 区域统计）
+website: https://github.com/
