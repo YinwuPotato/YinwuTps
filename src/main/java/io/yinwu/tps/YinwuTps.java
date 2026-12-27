@@ -44,6 +44,26 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class YinwuTps extends JavaPlugin {
 
     private int topRegions = 7;
+    private Command previousTps;
+    private TpsReportCommand installed;
+    private Map<String, Command> commands;
+    private record Request(CommandSender sender, String mode) {}
+    private final List<Request> pending = new ArrayList<>();
+
+    @Override
+    public void onDisable() {
+        synchronized (pending) {
+            pending.clear();
+        }
+        // 后续有别的插件接管时，保留它注册的命令。
+        if (commands != null && installed != null) {
+            if (previousTps == null) commands.remove("tps", installed);
+            else commands.replace("tps", installed, previousTps);
+        }
+        commands = null;
+        previousTps = null;
+        installed = null;
+    }
 
     @Override
     public void onEnable() {
@@ -61,7 +81,9 @@ public final class YinwuTps extends JavaPlugin {
             }
             TpsReportCommand command = new TpsReportCommand(this);
             command.setPermission("bukkit.command.tps");
-            simple.getKnownCommands().put("tps", command);
+            commands = simple.getKnownCommands();
+            previousTps = commands.put("tps", command);
+            installed = command;
             getLogger().info("已接管 /tps：输出中文性能报告（支持 /tps server|region）");
         } catch (Throwable throwable) {
             getLogger().warning("/tps 接管失败: " + throwable);
@@ -70,23 +92,51 @@ public final class YinwuTps extends JavaPlugin {
 
     boolean runReport(CommandSender sender, String[] args) {
         String mode = args.length > 0 ? args[0].toLowerCase(Locale.ROOT) : "all";
-        // 区域状态只能在全局线程读取
-        Bukkit.getGlobalRegionScheduler().run(this, task -> {
-            try {
-                List<RegionInfo> regions = collect();
-                for (Component line : buildReport(mode, regions)) {
-                    sender.sendMessage(line);
+        // 汇合在同一次全局调度前收到的请求，不跨批次缓存结果。
+        synchronized (pending) {
+            pending.add(new Request(sender, mode));
+            if (pending.size() == 1) {
+                try {
+                    Bukkit.getGlobalRegionScheduler().run(this, task -> servePending());
+                } catch (RuntimeException error) {
+                    pending.clear();
+                    throw error;
                 }
-            } catch (Throwable throwable) {
-                sender.sendMessage(Component.text("生成报告失败: " + throwable, NamedTextColor.RED));
             }
-        });
+        }
         return true;
+    }
+
+    private void servePending() {
+        List<Request> requests;
+        synchronized (pending) {
+            requests = List.copyOf(pending);
+            pending.clear();
+        }
+        if (requests.isEmpty()) return;
+        List<RegionInfo> regions;
+        try {
+            regions = collect(requests.stream().anyMatch(r -> !r.mode().equals("server")));
+        } catch (RuntimeException error) {
+            getLogger().warning("区域采样失败 " + error);
+            for (Request request : requests) request.sender().sendMessage(Component.text("区域采样失败，请稍后再试。", NamedTextColor.RED));
+            return;
+        }
+        Map<String, List<Component>> reports = new HashMap<>();
+        for (Request request : requests) {
+            try {
+                for (Component line : reports.computeIfAbsent(request.mode(), mode -> buildReport(mode, regions))) {
+                    request.sender().sendMessage(line);
+                }
+            } catch (RuntimeException error) {
+                getLogger().warning("发送报告失败 " + error);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 采样
 
-    private List<RegionInfo> collect() {
+    private List<RegionInfo> collect(boolean details) {
         List<RegionInfo> regions = new ArrayList<>();
         for (World world : Bukkit.getWorlds()) {
             ServerLevel level = serverLevel(world);
@@ -127,8 +177,8 @@ public final class YinwuTps extends JavaPlugin {
                 continue;
             }
 
-            // 2) 玩家：一次遍历
-            for (ServerPlayer online : level.players()) {
+            // 摘要不需要玩家分布、悬停详情或实体排行。
+            if (details) for (ServerPlayer online : level.players()) {
                 Integer index = chunkToRegion.get(packChunk(online.getBlockX() >> 4, online.getBlockZ() >> 4));
                 if (index == null) {
                     continue;
@@ -152,11 +202,11 @@ public final class YinwuTps extends JavaPlugin {
                 }
                 MutableRegion info = skeletons.get(index);
                 info.entities++;
-                info.entityTypes.merge(entityKey(entity), 1, Integer::sum);
+                if (details) info.entityTypes.merge(entityKey(entity), 1, Integer::sum);
             }
 
             for (MutableRegion skeleton : skeletons) {
-                regions.add(skeleton.toInfo());
+                regions.add(skeleton.toInfo(details));
             }
         }
         return regions;
@@ -378,8 +428,8 @@ public final class YinwuTps extends JavaPlugin {
         int centerZ;
         final Map<String, Integer> entityTypes = new HashMap<>();
 
-        RegionInfo toInfo() {
-            List<Map.Entry<String, Integer>> top = entityTypes.entrySet().stream()
+        RegionInfo toInfo(boolean details) {
+            List<Map.Entry<String, Integer>> top = !details ? List.of() : entityTypes.entrySet().stream()
                     .sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
                     .limit(10)
                     .toList();
